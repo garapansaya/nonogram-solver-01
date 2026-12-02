@@ -38,19 +38,22 @@ const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // more room, and the total cap keeps the whole set near ~12 s locally.
 // NOTE (2026-12-02, honest status): the practice set's four 60-70 puzzles
 // (i007-i010) are still unsolved at any budget tried (up to 3M line solves
-// on i007 alone). They have essentially unique solutions, propagation leaves
+// on i007 alone, and 3M on a hard fresh-draw 46x50, s2-i005, which also
+// failed). They have essentially unique solutions, propagation leaves
 // ~4,000 of ~4,400 cells unknown, single-cell probing fixes ~1 cell,
 // iterated decimation stalls after ~70 safe cells, loopy BP polarizes to a
 // confidently-wrong fixed point (~70% accurate), simulated annealing
 // plateaus at cost ~150, and the planted placement of the most-constrained
 // line ranks ~70,000th by one-step belief score, so belief-ordered line
-// branching cannot reach it. The large-tier search below is therefore the
-// deeper, better-guided variant (no probing, marginal branching at every
-// depth) to maximise the chance on borderline fresh-draw puzzles, not a
-// claim to have cracked the practice big four.
+// branching cannot reach it. Budgets were tried raised (100k/800k) and
+// reverted: the extra work bought nothing on 12 fresh-draw large puzzles
+// and only cost wall time, so the caps stay at 50k/600k. The large-tier
+// search below is the deeper, better-guided variant (no probing, marginal
+// branching at every depth) to maximise the chance on borderline fresh-draw
+// puzzles, not a claim to have cracked the practice big four.
 const WORK_SMALL = 120000;
-const WORK_LARGE = 100000;
-const WORK_TOTAL = 800000;
+const WORK_LARGE = 50000;
+const WORK_TOTAL = 600000;
 
 let workTotal = 0;
 
