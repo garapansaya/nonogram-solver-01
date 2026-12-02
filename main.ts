@@ -90,17 +90,24 @@ function checkSolution(grid, p) {
 // Per-puzzle scratch buffers, reused by every line solve of the puzzle.
 // F, B, E are flat (maxN+1) x stride tables; line/out are temp line buffers.
 // ---------------------------------------------------------------------------
-function makeScratch(maxN, maxK) {
+function makeScratch(w, h, maxK) {
+  const maxN = Math.max(w, h);
   const stride = maxK + 1;
   return {
     stride,
     F: new Uint8Array((maxN + 1) * stride),
     B: new Uint8Array((maxN + 1) * stride),
     E: new Uint8Array((maxN + 1) * stride),
+    // Double tables for placement-count marginals (belief propagation).
+    Fd: new Float64Array((maxN + 1) * stride),
+    Bd: new Float64Array((maxN + 1) * stride),
     diff: new Int32Array(maxN + 1),
     zeroPref: new Int32Array(maxN + 1),
     line: new Int8Array(maxN),
     out: new Int8Array(maxN),
+    marg: new Float64Array(maxN),
+    rowBelief: new Float64Array(w * h),
+    colBelief: new Float64Array(w * h),
   };
 }
 
@@ -181,6 +188,112 @@ function solveLine(n, blocks, known, out, S) {
     else out[c] = -1;
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Placement-count marginals (one step of belief propagation, from scratch).
+// lineMarginals: for one line, the fraction of its consistent placements
+// that fill each cell. Writes into marg (Float64Array(n)). Returns the total
+// placement count, or 0 on contradiction. Counts are doubles; they can be
+// astronomically large, but only their ratios are used.
+// ---------------------------------------------------------------------------
+function lineMarginals(n, blocks, known, marg, S) {
+  const k = blocks.length;
+  const st = S.stride;
+  const Fd = S.Fd, Bd = S.Bd;
+  Fd.fill(0); Bd.fill(0);
+  const at = (i, j) => i * st + j;
+  const zeroPref = S.zeroPref;
+  zeroPref[0] = 0;
+  for (let i = 0; i < n; i++) zeroPref[i + 1] = zeroPref[i] + (known[i] === 0 ? 1 : 0);
+  const blockFits = (s, L) => zeroPref[s + L] - zeroPref[s] === 0;
+  Fd[at(0, 0)] = 1;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= k; j++) {
+      const v = Fd[at(i, j)];
+      if (!v) continue;
+      if (known[i] !== 1) Fd[at(i + 1, j)] += v;
+      if (j < k) {
+        const L = blocks[j];
+        if (i + L <= n && blockFits(i, L)) {
+          if (i + L === n) Fd[at(n, j + 1)] += v;
+          else if (known[i + L] !== 1) Fd[at(i + L + 1, j + 1)] += v;
+        }
+      }
+    }
+  }
+  const total = Fd[at(n, k)];
+  if (total === 0) return 0;
+  Bd[at(n, k)] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = k; j >= 0; j--) {
+      let v = 0;
+      if (known[i] !== 1) v += Bd[at(i + 1, j)];
+      if (j < k) {
+        const L = blocks[j];
+        if (i + L <= n && blockFits(i, L)) {
+          if (i + L === n) { if (j + 1 === k) v += 1; }
+          else if (known[i + L] !== 1) v += Bd[at(i + L + 1, j + 1)];
+        }
+      }
+      Bd[at(i, j)] = v;
+    }
+  }
+  for (let c = 0; c < n; c++) marg[c] = 0;
+  for (let j = 0; j < k; j++) {
+    const L = blocks[j];
+    for (let s = 0; s + L <= n; s++) {
+      if (!Fd[at(s, j)] || !blockFits(s, L)) continue;
+      let suffix = 0;
+      if (s + L === n) { if (j + 1 === k) suffix = 1; }
+      else if (known[s + L] !== 1) suffix = Bd[at(s + L + 1, j + 1)];
+      if (!suffix) continue;
+      const w = Fd[at(s, j)] * suffix;
+      for (let t = s; t < s + L; t++) marg[t] += w;
+    }
+  }
+  for (let c = 0; c < n; c++) marg[c] /= total;
+  return total;
+}
+
+// The unknown cell the row/column marginals are most sure about, with its
+// likelier value. Combines the row and column marginals of each cell as
+// independent evidence. Returns {cell, value} or null when a line contradicts
+// (caller then falls back to the cheap branch choice).
+function branchCellMarginal(p, grid, S, work) {
+  const { w, h, rows, cols } = p;
+  const line = S.line, marg = S.marg;
+  const rowBelief = S.rowBelief, colBelief = S.colBelief;
+  for (let r = 0; r < h; r++) {
+    for (let c = 0; c < w; c++) line[c] = grid[r * w + c];
+    if (++work.count > work.budget) return null;
+    if (lineMarginals(w, rows[r], line, marg, S) === 0) return null;
+    for (let c = 0; c < w; c++) rowBelief[r * w + c] = marg[c];
+  }
+  for (let c = 0; c < w; c++) {
+    for (let r = 0; r < h; r++) line[r] = grid[r * w + c];
+    if (++work.count > work.budget) return null;
+    if (lineMarginals(h, cols[c], line, marg, S) === 0) return null;
+    for (let r = 0; r < h; r++) colBelief[r * w + c] = marg[r];
+  }
+  let bestCell = -1;
+  let bestScore = -1;
+  let bestValue = 1;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] !== -1) continue;
+    const rm = rowBelief[i], cm = colBelief[i];
+    const num = rm * cm;
+    const den = num + (1 - rm) * (1 - cm);
+    const belief = den > 0 ? num / den : 0.5;
+    const score = Math.abs(belief - 0.5);
+    if (score > bestScore) {
+      bestScore = score;
+      bestCell = i;
+      bestValue = belief >= 0.5 ? 1 : 0;
+    }
+  }
+  if (bestCell < 0) return null;
+  return { cell: bestCell, value: bestValue };
 }
 
 // ---------------------------------------------------------------------------
@@ -315,8 +428,11 @@ function branchCell(p, grid) {
 // Depth-first search. Probing runs only at shallow nodes (depth <=
 // PROBE_MAX_DEPTH); deeper nodes use plain propagation, so the work budget
 // is spent on branching instead of re-probing a nearly unchanged grid.
-// Returns a solved grid or null.
+// Branching uses placement-count marginals at shallow nodes (the cell the
+// row/column marginals are most sure about, likelier value first) and the
+// cheap most-constrained-line choice deeper. Returns a solved grid or null.
 const PROBE_MAX_DEPTH = 2;
+const MARGINAL_MAX_DEPTH = 6;
 function search(p, S, work) {
   let solution = null;
   const visit = (grid, depth) => {
@@ -332,9 +448,19 @@ function search(p, S, work) {
     if (work.count > work.budget) return;
     if (status === 'contradiction') return;
     if (status === 'solved') { solution = grid; return; }
-    const cell = branchCell(p, grid);
+    let cell = -1;
+    let values = [1, 0];
+    if (depth <= MARGINAL_MAX_DEPTH) {
+      const m = branchCellMarginal(p, grid, S, work);
+      if (work.count > work.budget) return;
+      if (m !== null) {
+        cell = m.cell;
+        values = [m.value, 1 - m.value];
+      }
+    }
+    if (cell < 0) cell = branchCell(p, grid);
     if (cell < 0) return;
-    for (const v of [1, 0]) {
+    for (const v of values) {
       const g2 = Int8Array.from(grid);
       g2[cell] = v;
       visit(g2, depth + 1);
@@ -350,7 +476,7 @@ function solvePuzzle(p) {
     ...p.rows.map((r) => r.length),
     ...p.cols.map((c) => c.length),
   );
-  const S = makeScratch(Math.max(p.w, p.h), maxK);
+  const S = makeScratch(p.w, p.h, maxK);
   const perPuzzle = Math.max(p.w, p.h) > 50 ? WORK_LARGE : WORK_SMALL;
   const budget = Math.min(perPuzzle, WORK_TOTAL - workTotal);
   const work = { count: 0, budget: Math.max(0, budget) };
@@ -359,7 +485,7 @@ function solvePuzzle(p) {
   if (solved !== null && checkSolution(solved, p)) return { grid: solved, work: work.count };
   // Best effort: propagate from scratch, unknowns as empty (format-valid).
   const fallback = new Int8Array(p.w * p.h).fill(-1);
-  const S2 = makeScratch(Math.max(p.w, p.h), maxK);
+  const S2 = makeScratch(p.w, p.h, maxK);
   const work2 = { count: 0, budget: 10000 };
   const rd = new Uint8Array(p.h).fill(1);
   const cd = new Uint8Array(p.w).fill(1);
