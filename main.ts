@@ -12,7 +12,9 @@
 //      both trials agree on are set. Repeated to a fixpoint.
 //   4. Search: depth-first over single cells — the first unknown cell of the
 //      line with the fewest unknown cells, filled first, then empty — with
-//      probing at every node and backtracking on contradiction.
+//      probing at every node and backtracking on contradiction. For puzzles
+//      over 50 a side probing is disabled (it fixes ~1 cell for ~40k line
+//      solves there) and branching stays marginal-guided at every depth.
 //   5. Determinism: no clock reads, no randomness, fixed iteration order;
 //      the search is bounded by a deterministic budget counted in line
 //      solves, never by time, so two executions write byte-identical outputs.
@@ -31,10 +33,24 @@ const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Sized so the whole set stays well inside the 60 s wall on a slower server.
 // Puzzles up to 50 a side get room to finish (the 40-50 tier needs ~80k);
 // the 60-70 tier has never finished within 150k here, so it gets a bounded
-// share instead of each burning a full budget unsolved.
+// share instead of each burning a full budget unsolved. Raised 2026-12-02:
+// the large tier gets 100k (from 50k) so a borderline fresh-draw puzzle has
+// more room, and the total cap keeps the whole set near ~12 s locally.
+// NOTE (2026-12-02, honest status): the practice set's four 60-70 puzzles
+// (i007-i010) are still unsolved at any budget tried (up to 3M line solves
+// on i007 alone). They have essentially unique solutions, propagation leaves
+// ~4,000 of ~4,400 cells unknown, single-cell probing fixes ~1 cell,
+// iterated decimation stalls after ~70 safe cells, loopy BP polarizes to a
+// confidently-wrong fixed point (~70% accurate), simulated annealing
+// plateaus at cost ~150, and the planted placement of the most-constrained
+// line ranks ~70,000th by one-step belief score, so belief-ordered line
+// branching cannot reach it. The large-tier search below is therefore the
+// deeper, better-guided variant (no probing, marginal branching at every
+// depth) to maximise the chance on borderline fresh-draw puzzles, not a
+// claim to have cracked the practice big four.
 const WORK_SMALL = 120000;
-const WORK_LARGE = 50000;
-const WORK_TOTAL = 600000;
+const WORK_LARGE = 100000;
+const WORK_TOTAL = 800000;
 
 let workTotal = 0;
 
@@ -426,19 +442,21 @@ function branchCell(p, grid) {
 }
 
 // Depth-first search. Probing runs only at shallow nodes (depth <=
-// PROBE_MAX_DEPTH); deeper nodes use plain propagation, so the work budget
-// is spent on branching instead of re-probing a nearly unchanged grid.
-// Branching uses placement-count marginals at shallow nodes (the cell the
-// row/column marginals are most sure about, likelier value first) and the
-// cheap most-constrained-line choice deeper. Returns a solved grid or null.
-const PROBE_MAX_DEPTH = 2;
-const MARGINAL_MAX_DEPTH = 6;
-function search(p, S, work) {
+// probeDepth); deeper nodes use plain propagation, so the work budget is
+// spent on branching instead of re-probing a nearly unchanged grid.
+// Branching uses placement-count marginals at shallow nodes (depth <=
+// marginalDepth: the cell the row/column marginals are most sure about,
+// likelier value first) and the cheap most-constrained-line choice deeper.
+// Returns a solved grid or null. For large puzzles (max side > 50) the
+// caller passes probeDepth = -1 (probing is useless there: it fixes ~1 cell
+// for ~40k line solves) and marginalDepth = Infinity, so the search stays
+// marginal-guided all the way down and reaches much greater depth.
+function search(p, S, work, probeDepth, marginalDepth) {
   let solution = null;
   const visit = (grid, depth) => {
     if (solution !== null || work.count > work.budget) return;
     let status;
-    if (depth <= PROBE_MAX_DEPTH) {
+    if (depth <= probeDepth) {
       status = probe(p, grid, S, work);
     } else {
       const rowDirty = new Uint8Array(p.h).fill(1);
@@ -450,7 +468,7 @@ function search(p, S, work) {
     if (status === 'solved') { solution = grid; return; }
     let cell = -1;
     let values = [1, 0];
-    if (depth <= MARGINAL_MAX_DEPTH) {
+    if (depth <= marginalDepth) {
       const m = branchCellMarginal(p, grid, S, work);
       if (work.count > work.budget) return;
       if (m !== null) {
@@ -480,7 +498,11 @@ function solvePuzzle(p) {
   const perPuzzle = Math.max(p.w, p.h) > 50 ? WORK_LARGE : WORK_SMALL;
   const budget = Math.min(perPuzzle, WORK_TOTAL - workTotal);
   const work = { count: 0, budget: Math.max(0, budget) };
-  const solved = search(p, S, work);
+  // Small/medium: probing + marginal branching to depth 6 (the proven
+  // combination that solves i001-i006). Large: no probing, marginal
+  // branching at every depth (deeper, better-guided search).
+  const large = Math.max(p.w, p.h) > 50;
+  const solved = search(p, S, work, large ? -1 : 2, large ? Infinity : 6);
   workTotal += work.count;
   if (solved !== null && checkSolution(solved, p)) return { grid: solved, work: work.count };
   // Best effort: propagate from scratch, unknowns as empty (format-valid).
